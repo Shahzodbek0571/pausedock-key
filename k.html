@@ -47,7 +47,7 @@
   </section>
 
   <section id="nokey" hidden>
-    <p class="missing">Scan your PauseDock key sticker.</p>
+    <p class="missing" id="message">Scan your PauseDock key sticker.</p>
   </section>
 </main>
 
@@ -84,38 +84,90 @@ async function totp(secretBytes, step, digits = DIGITS) {
 // END TOTP
 
 (function () {
-  const params = new URLSearchParams(location.hash.slice(1));
-  const encoded = params.get("s") || "";
-  let secret = null;
-  try { secret = encoded ? base32Decode(encoded) : null; } catch { secret = null; }
+  // Friction, not a vault: the key lives only in this page's memory. It leaves the address bar
+  // at once (so an open tab, a bookmark or a shared link has no key; the browser history may
+  // still have it) and is forgotten 10 minutes after the scan, so the next early unlock means
+  // walking to the sticker again.
+  const FORGET_AFTER_MS = 10 * 60 * 1000;
 
-  if (!secret || secret.length < 10 || !(window.crypto && crypto.subtle)) {
-    document.getElementById("nokey").hidden = false;
-    return;
-  }
-  document.getElementById("key").hidden = false;
-
+  const keyEl = document.getElementById("key");
+  const noKeyEl = document.getElementById("nokey");
+  const messageEl = document.getElementById("message");
   const codeEl = document.getElementById("code");
   const barEl = document.getElementById("bar");
   const leftEl = document.getElementById("left");
-  let shownStep = null;
+  let secret = null, readAt = 0, shownStep = null, timer = 0;
+
+  /** The key from the address (#s=...), which is then removed from the address bar. */
+  function readKeyFromAddress() {
+    const encoded = new URLSearchParams(location.hash.slice(1)).get("s") || "";
+    if (location.hash) {
+      try { history.replaceState(null, "", location.pathname); } catch { /* the code still works */ }
+    }
+    try {
+      const bytes = encoded ? base32Decode(encoded) : null;
+      return bytes && bytes.length >= 10 ? bytes : null;
+    } catch { return null; }
+  }
+
+  function forget() {
+    if (secret) secret.fill(0);
+    secret = null;
+    shownStep = null;
+    clearInterval(timer);
+    codeEl.textContent = "";
+  }
+
+  function showMessage(text) {
+    forget();
+    keyEl.hidden = true;
+    messageEl.textContent = text;
+    noKeyEl.hidden = false;
+  }
+
+  function start() {
+    const bytes = readKeyFromAddress();
+    if (!bytes || !(window.crypto && crypto.subtle)) {
+      showMessage("Scan your PauseDock key sticker.");
+      return;
+    }
+    forget();
+    secret = bytes;
+    readAt = Date.now();
+    noKeyEl.hidden = true;
+    keyEl.hidden = false;
+    tick();
+    timer = setInterval(tick, 1000);
+  }
 
   async function tick() {
+    if (!secret) return;
+    const age = Date.now() - readAt;
+    if (age >= FORGET_AFTER_MS || age < 0) { // < 0: the phone clock was moved back
+      showMessage("Scan your sticker again.");
+      return;
+    }
     const now = Math.floor(Date.now() / 1000);
     const step = Math.floor(now / STEP_SECONDS);
     const left = STEP_SECONDS - (now % STEP_SECONDS);
     if (step !== shownStep) {
       shownStep = step;
-      const code = await totp(secret, step);
+      const key = secret;
+      const code = await totp(key, step);
+      if (key !== secret) return; // forgotten or replaced meanwhile
       codeEl.innerHTML = "<span>" + code.slice(0, 3) + "</span><span>" + code.slice(3) + "</span>";
     }
     barEl.style.width = (left / STEP_SECONDS * 100) + "%";
     leftEl.textContent = "New code in " + Math.floor(left / 60) + ":" + String(left % 60).padStart(2, "0");
   }
-  tick();
-  setInterval(tick, 1000);
-  // Phones pause timers in the background: refresh at once when the page is shown again.
+
+  start();
+  // Phones pause timers in the background: check at once when the page is shown again (this is
+  // also when a key older than 10 minutes is forgotten).
   document.addEventListener("visibilitychange", () => { if (!document.hidden) tick(); });
+  window.addEventListener("pageshow", () => tick());
+  // Scanned again while this page was open in the same tab: only the #s=... part changes, no reload.
+  window.addEventListener("hashchange", () => { if (location.hash) start(); });
 })();
 </script>
 </body>
